@@ -157,3 +157,47 @@ Learn more about the power of Turborepo:
 - [Filtering](https://turborepo.dev/docs/crafting-your-repository/running-tasks#using-filters)
 - [Configuration Options](https://turborepo.dev/docs/reference/configuration)
 - [CLI Usage](https://turborepo.dev/docs/reference/command-line-reference)
+
+## Quant core
+
+The Quant core computes deterministic metrics from local SEC company-facts JSON. It uses no LLM or network calls.
+
+| Metric | Formula | US-GAAP concepts, fallback order |
+|---|---|---|
+| Gross margin | `(revenue - cost_of_revenue) / revenue` | Revenue: `RevenueFromContractWithCustomerExcludingAssessedTax`, `Revenues`, `RevenueFromContractWithCustomerIncludingAssessedTax`, `SalesRevenueNet`; cost: `CostOfRevenue`, `CostOfGoodsAndServicesSold`, `CostOfGoodsSold`, `CostOfServices` |
+| Operating margin | `operating_income / revenue` | Operating income: `OperatingIncomeLoss`; revenue: same revenue fallback above |
+| Revenue growth | `(revenue - prior_revenue) / prior_revenue` | Revenue: same revenue fallback above; prior revenue is the preceding comparable duration in the same filing |
+| Free cash flow | `operating_cash_flow - capex` | Cash flow: `NetCashProvidedByUsedInOperatingActivities`; capex: `PaymentsToAcquirePropertyPlantAndEquipment`, `PaymentsToAcquireProductiveAssets` |
+| Debt to equity | `(long_term_debt + short_term_debt) / equity` | Long-term debt: `LongTermDebtNoncurrent`, `LongTermDebt`; short-term debt: `DebtCurrent`, `LongTermDebtCurrent`, `ShortTermBorrowings`; equity: `StockholdersEquity` |
+| Receivables to revenue | `receivables / revenue` | Receivables: `AccountsReceivableNetCurrent`, `ReceivablesNetCurrent`; revenue: same revenue fallback above |
+
+Duration facts are matched by accession number, period end, and duration length (350–380 days for annual flows); balance-sheet facts are matched by accession number and period end. Accession number alone is insufficient because a filing can include both quarterly and annual facts. The extractors are in `apps/api/Quant/extraction.py`; concept fallbacks and metric definitions are in `apps/api/Quant/compute.py`.
+
+If a required input is missing, that metric is skipped rather than estimated or filled with zero. A non-computable result, such as division by zero or non-positive equity, is also skipped. The caller receives the skipped metric and reason; no metric row is created for a skipped result.
+
+Computed metric provenance is stored in the current model's `metrics.source_field` JSONB column (singular). It maps logical input names to the selected fact details, for example:
+
+```json
+{
+  "revenue": {
+    "concept": "Revenues",
+    "value": "<reported XBRL value>",
+    "start": "<reported period start>",
+    "end": "<reported period end>",
+    "accn": "<filing accession number>",
+    "form": "10-K"
+  }
+}
+```
+
+Comparisons are implemented in `apps/api/Quant/compare.py`; `THRESHOLDS` is defined there. Ratio changes use absolute differences; free-cash-flow dollar changes and debt-to-equity leverage changes use relative differences. Current thresholds are 0.03 for gross margin, 0.03 for operating margin, 0.10 for revenue growth, 0.20 for free cash flow, 0.25 for debt to equity, and 0.03 for receivables to revenue. Free-cash-flow sign changes are flagged separately. Relative change is skipped when the prior value is zero, except a free-cash-flow sign change is still reported.
+
+Known limitations: only 10-K filings are covered by the current runner; debt concepts vary between companies; banks and insurers may not report the inputs needed for some metrics. The live database schema must also contain the `metric_changes` table before comparison rows can be persisted.
+
+From `apps/api`, run the read-only coverage report, the metric computation/persistence step, and tests with:
+
+```powershell
+python -m scripts.quant_coverage AAPL MSFT JPM WMT XOM
+python -m Quant.testrun
+pytest -v
+```

@@ -1,9 +1,11 @@
 from uuid import uuid4
 from sqlalchemy import (
+    Boolean,
     Column,
     Date,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     TIMESTAMP,
@@ -84,7 +86,25 @@ class Metrics(Base):
     source_field = Column(JSONB, nullable=True)
     computed_at = Column(TIMESTAMP, default=func.now())
 
+    __table_args__ = (UniqueConstraint("filing_id", "name", "period_end"),)
+
     filing = relationship("Filings", back_populates="metrics")
+
+class MetricChange(Base):
+    __tablename__ = "metric_changes"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    filing_id = Column(ForeignKey("filings.id"), nullable=False)
+    prev_filing_id = Column(ForeignKey("filings.id"), nullable=False)
+    name = Column(String, nullable=False)
+    value = Column(Float)
+    prior_value = Column(Float)
+    change = Column(Float)
+    change_type = Column(String)
+    threshold = Column(Float)
+    flagged = Column(Boolean, nullable=False)
+    direction = Column(String)
+    reason = Column(String)
+    __table_args__ = (UniqueConstraint("filing_id", "name"),)
 
 
 class Diff(Base):
@@ -95,8 +115,15 @@ class Diff(Base):
     prev_filing_id = Column(UUID(as_uuid=True), ForeignKey("filings.id"), nullable=True)
     old_paragraph_id = Column(UUID(as_uuid=True), ForeignKey("paragraphs.id"), nullable=True)
     new_paragraph_id = Column(UUID(as_uuid=True), ForeignKey("paragraphs.id"), nullable=True)
+    section_name = Column(String, nullable=False)
     change_type = Column(String, nullable=False)
-    similarity = Column(Float, nullable=False)
+    similarity = Column(Float, nullable=True)
+    filtered_reason = Column(String, nullable=True)
+    word_diff = Column(JSONB, nullable=True)
+
+    __table_args__ = (
+        Index("ix_diffs_filing_section_change", "filing_id", "section_name", "change_type"),
+    )
 
     filing = relationship("Filings", foreign_keys=[filing_id], back_populates="diffs")
     prev_filing = relationship("Filings", foreign_keys=[prev_filing_id])
@@ -116,4 +143,3 @@ class Finding(Base):
     evidence = Column(String, nullable=True)
 
     filing = relationship("Filings", back_populates="findings")
-

@@ -1,9 +1,10 @@
 import asyncio
-from datetime import date
+from collections import defaultdict
+from datetime import date, datetime, timezone
+
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from collections import defaultdict
 
 try:
     from config.database import AsyncSessionLocal
@@ -15,7 +16,6 @@ except ModuleNotFoundError:
     from apps.api.edgar_client.client import get_json
     from apps.api.models.company import Company
     from apps.api.models.filings import Filings
-
 
 
 WANTED_FORMS = {"10-K", "10-Q"}
@@ -45,18 +45,31 @@ def _rows_from_block(block: dict, company_id) -> list[dict]:
     return rows
 
 
-def _limit_per_form(rows: list[dict], n_10k: int, n_10q: int) -> list[dict]:
+def _limit_per_form(rows: list[dict], n_10k: int | None, n_10q: int | None) -> list[dict]:
     limits = {"10-K": n_10k, "10-Q": n_10q}
     rows = sorted(rows, key=lambda r: r["filing_date"], reverse=True)
     counts = defaultdict(int)
+    seen_accns = set()
     kept = []
     for r in rows:
-        if counts[r["form_type"]] < limits[r["form_type"]]:
+        accn = r["accession_number"]
+        if accn in seen_accns:
+            continue
+        seen_accns.add(accn)
+        limit = limits.get(r["form_type"])
+        if limit is None or counts[r["form_type"]] < limit:
             kept.append(r)
             counts[r["form_type"]] += 1
     return kept
 
-async def fetch_filings(session: AsyncSession, ticker: str, include_older: bool = False , n_10k=3, n_10q=4) -> int:
+
+async def fetch_filings(
+    session: AsyncSession,
+    ticker: str,
+    include_older: bool = False,
+    n_10k: int | None = 3,
+    n_10q: int | None = 4,
+) -> int:
     res = await session.execute(
         select(Company).where(Company.ticker == ticker.upper())
     )
@@ -71,31 +84,30 @@ async def fetch_filings(session: AsyncSession, ticker: str, include_older: bool 
         for f in data["filings"].get("files", []):
             older = get_json(BASE + f["name"])
             rows += _rows_from_block(older, company.id)
-            rows = _limit_per_form(rows, n_10k, n_10q)   
+
+    rows = _limit_per_form(rows, n_10k, n_10q)
 
     if rows:
         stmt = insert(Filings).values(rows).on_conflict_do_nothing(
             index_elements=[Filings.accession_number]
         )
         await session.execute(stmt)
-        await session.commit()
+
+    company.last_polled = datetime.now(timezone.utc).replace(tzinfo=None)
+    await session.commit()
     return len(rows)
 
 
-# --- TEST TRIGGER BLOCK ---
 async def main():
     async with AsyncSessionLocal() as session:
-        # Test with AAPL (already in DB)
         count = await fetch_filings(session, "MSFT")
         print(f"Successfully loaded {count} filings for MSFT")
 
-        # Verify query from database
-        res = await session.execute(
-            select(Filings).limit(3)
-        )
+        res = await session.execute(select(Filings).limit(3))
         filings = res.scalars().all()
         for f in filings:
             print(f"Stored Filing: {f.form_type} on {f.filing_date} (Accession: {f.accession_number})")
+
 
 if __name__ == "__main__":
     asyncio.run(main())
